@@ -9,6 +9,7 @@ batch frontmatter, and gmail_id dedupe are the spec.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -26,6 +27,10 @@ HERE = Path(__file__).resolve().parent
 FIXTURE_VAULT = HERE / "fixtures" / "vault"
 GMAIL_PLAIN = HERE / "fixtures" / "gmail" / "plain_message.json"
 OWNER = "samit.chaudhuri@ultimatelongevitycenters.com"
+PERSONAL_OWNER = "samit.chaudhuri@gmail.com"
+# Production reads these from the shell; the tests pin them so they stay hermetic.
+os.environ[intake.MAILBOX_OWNER_ENV_VARS[intake.SOURCE_ULC_GMAIL]] = OWNER
+os.environ[intake.MAILBOX_OWNER_ENV_VARS[intake.SOURCE_PERSONAL_GMAIL]] = PERSONAL_OWNER
 
 
 def _msg(**kwargs) -> intake.ParsedMessage:

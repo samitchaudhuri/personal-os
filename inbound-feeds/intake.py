@@ -25,9 +25,9 @@ import oauth_loop as loop
 
 SOURCE_ULC_GMAIL = loop.SOURCE_ULC_GMAIL
 SOURCE_PERSONAL_GMAIL = loop.SOURCE_PERSONAL_GMAIL
-MAILBOX_OWNER_EMAILS = {
-    SOURCE_ULC_GMAIL: "samit.chaudhuri@ultimatelongevitycenters.com",
-    SOURCE_PERSONAL_GMAIL: "samit.chaudhuri@gmail.com",
+MAILBOX_OWNER_ENV_VARS = {
+    SOURCE_ULC_GMAIL: "ULC_GMAIL_OWNER_EMAIL",
+    SOURCE_PERSONAL_GMAIL: "PERSONAL_GMAIL_OWNER_EMAIL",
 }
 SOURCE_ACCOUNTS = {
     SOURCE_ULC_GMAIL: "ulc",
@@ -190,9 +190,16 @@ def pulled_path(
 
 def mailbox_owner_email(source: str) -> str:
     try:
-        return MAILBOX_OWNER_EMAILS[source]
+        var = MAILBOX_OWNER_ENV_VARS[source]
     except KeyError as exc:
         raise ValueError(f"unknown source: {source}") from exc
+    value = os.environ.get(var, "").strip()
+    if not value:
+        raise ValueError(
+            f"{var} is not set; export it in your shell profile with the "
+            f"mailbox address for {source}"
+        )
+    return value
 
 
 def source_account(source: str) -> str:

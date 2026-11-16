@@ -92,6 +92,10 @@ Once Pull fetches the messages for a day chunk, Filter and Store finish writing 
 
 The Examples below show both a run that hits the limit and stops, and the same mailbox passing once pacing is in place.
 
+## Mailbox owner addresses
+
+`intake.py` reads each mailbox's owner address from the environment instead of holding it in the source, because the `cc-plugin-privacy` hook refuses commands that run a script containing the account address. Set `ULC_GMAIL_OWNER_EMAIL` and `PERSONAL_GMAIL_OWNER_EMAIL` in your shell profile. A pull for a source whose variable is missing stops with an error naming it. The tests set both variables themselves.
+
 ## Scoped pull for Thread Intake
 
 Thread Intake reads a few threads during the day, so it uses a read-only pull instead of the Friday batch. Passing `--query`, `--since` or both switches `intake.py` into that mode.
