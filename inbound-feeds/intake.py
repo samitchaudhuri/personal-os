@@ -37,12 +37,9 @@ PULLED_SUFFIX = {
     SOURCE_ULC_GMAIL: "Pulled ULC Gmail.md",
     SOURCE_PERSONAL_GMAIL: "Pulled Personal Gmail.md",
 }
-FRANCHISE_DOMAINS = frozenset(
-    {
-        "sequelbrands.com",
-        "ultimatelongevitycenters.com",
-    }
-)
+RULES_FILENAME = "Intake Rules.md"
+DOMAINS_HEADING = "Watched sender domains"
+SUBJECTS_HEADING = "Watched subject words"
 CONSUMER_MAIL_DOMAINS = frozenset(
     {
         "gmail.com",
@@ -91,14 +88,6 @@ RECEIPT_SUBJECT = re.compile(
 )
 DISPUTE = re.compile(
     r"\b(dispute|void|withdraw|does not match|please reverse|do not pay)\b",
-    re.I,
-)
-SUBSTANCE = re.compile(
-    r"\b(decision|deadline|loi|letter of intent|site|build-?out|"
-    r"please (reply|confirm|review|advise)|need(s)? a reply|"
-    r"entity|formation|lease|compliance|franchise|counsel|invoice|"
-    r"amendment|operating agreement|articles of organization|"
-    r"holdco|opco)\b",
     re.I,
 )
 MIXED_HOUSEHOLD_LEGAL = re.compile(
@@ -165,6 +154,70 @@ def default_vault_root() -> Path:
 
 def intake_dir(vault_root: Path) -> Path:
     return vault_root / "Management" / "Intake"
+
+
+class RulesError(Exception):
+    """Intake Rules.md is missing a watchlist or holds an entry we cannot use."""
+
+
+@dataclass(frozen=True)
+class Watchlists:
+    """The two editable lists from Intake Rules.md."""
+
+    domains: frozenset[str]
+    subjects: re.Pattern[str]
+
+
+def rules_path(vault_root: Path) -> Path:
+    return intake_dir(vault_root) / RULES_FILENAME
+
+
+def _bullets_under(text: str, heading: str) -> list[str]:
+    """Bullet entries between a heading line and the next heading."""
+    entries: list[str] = []
+    inside = False
+    found = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            title = stripped.lstrip("#").strip()
+            if inside:
+                break
+            if title.lower() == heading.lower():
+                inside = found = True
+            continue
+        if inside and stripped.startswith(("- ", "* ")):
+            entries.append(stripped[2:].strip())
+    if not found:
+        raise RulesError(f"Intake Rules.md has no '{heading}' heading")
+    if not entries:
+        raise RulesError(f"Intake Rules.md '{heading}' list is empty")
+    return entries
+
+
+def parse_watchlists(text: str) -> Watchlists:
+    domains: set[str] = set()
+    for entry in _bullets_under(text, DOMAINS_HEADING):
+        domain = entry.lower()
+        if "@" in domain or re.search(r"\s", domain) or "." not in domain:
+            raise RulesError(
+                f"'{DOMAINS_HEADING}' entry {entry!r} is not a bare domain like example.com"
+            )
+        domains.add(domain)
+    words = sorted(
+        {w.lower() for w in _bullets_under(text, SUBJECTS_HEADING)}, key=len, reverse=True
+    )
+    pattern = re.compile(r"\b(" + "|".join(re.escape(w) for w in words) + r")\b", re.I)
+    return Watchlists(domains=frozenset(domains), subjects=pattern)
+
+
+def load_watchlists(vault_root: Path) -> Watchlists:
+    path = rules_path(vault_root)
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise RulesError(f"cannot read {path}: {exc}") from exc
+    return parse_watchlists(text)
 
 
 def ledger_path(vault_root: Path) -> Path:
@@ -361,9 +414,12 @@ def load_contacts(vault_root: Path) -> list[Contact]:
     return contacts
 
 
-def vendor_domains(contacts: Iterable[Contact], source: str) -> set[str]:
+def vendor_domains(
+    contacts: Iterable[Contact], source: str, watch: Watchlists | None = None
+) -> set[str]:
     owner = mailbox_owner_email(source)
-    domains: set[str] = set(FRANCHISE_DOMAINS)
+    watch = watch or load_watchlists(default_vault_root())
+    domains: set[str] = set(watch.domains)
     for contact in contacts:
         for email in contact.emails:
             if email == owner:
@@ -490,11 +546,12 @@ def is_calendar_noise(message: ParsedMessage) -> bool:
     return _body_len(message) < 400 or bool(CALENDAR_BODY_NOISE.search(message.body))
 
 
-def is_marketing(message: ParsedMessage) -> bool:
+def is_marketing(message: ParsedMessage, watch: Watchlists | None = None) -> bool:
     if message.headers.get("list-unsubscribe"):
         return True
     if UNSUBSCRIBE.search(message.body) and _body_len(message) < 1500:
-        if not SUBSTANCE.search(message.body):
+        watch = watch or load_watchlists(default_vault_root())
+        if not watch.subjects.search(message.body):
             return True
     return False
 
@@ -538,15 +595,17 @@ def classify(
     contacts: Iterable[Contact],
     source: str = SOURCE_ULC_GMAIL,
     known_domains: set[str] | None = None,
+    watch: Watchlists | None = None,
 ) -> Classification:
+    watch = watch or load_watchlists(default_vault_root())
     domains = known_domains if known_domains is not None else vendor_domains(
-        contacts, source
+        contacts, source, watch
     )
     msg_domains = participant_domains(message, source)
 
     if is_calendar_noise(message):
         return Classification(INGRESS_DROP, "calendar_rsvp")
-    if is_marketing(message):
+    if is_marketing(message, watch):
         return Classification(INGRESS_DROP, "marketing")
     if is_receipt(message):
         return Classification(INGRESS_DROP, "receipt")
@@ -556,10 +615,12 @@ def classify(
     if message.owner_in_thread:
         return Classification(INGRESS_KEEP, "replied_thread")
 
-    franchise_hit = bool(msg_domains & FRANCHISE_DOMAINS)
-    vendor_hit = bool(msg_domains & (domains - FRANCHISE_DOMAINS))
+    franchise_hit = bool(msg_domains & watch.domains)
+    vendor_hit = bool(msg_domains & (domains - watch.domains))
     known_hit = bool(msg_domains & domains)
-    has_substance = bool(SUBSTANCE.search(message.subject) or SUBSTANCE.search(message.body))
+    has_substance = bool(
+        watch.subjects.search(message.subject) or watch.subjects.search(message.body)
+    )
 
     if franchise_hit and has_substance:
         return Classification(INGRESS_KEEP, "franchise_ops")
@@ -871,7 +932,8 @@ def filter_and_store(
     pre_skipped_dupe: int = 0,
 ) -> tuple[RunCounts, Path]:
     contacts = load_contacts(vault_root)
-    domains = vendor_domains(contacts, source)
+    watch = load_watchlists(vault_root)
+    domains = vendor_domains(contacts, source, watch)
     seen = existing_gmail_ids(intake_dir(vault_root), source)
     dest = pulled_path(vault_root, run_date, source)
     counts = RunCounts(
@@ -885,7 +947,7 @@ def filter_and_store(
             counts.skipped_dupe += 1
             continue
         classification = classify(
-            message, contacts, source=source, known_domains=domains
+            message, contacts, source=source, known_domains=domains, watch=watch
         )
         if classification.ingress == INGRESS_DROP:
             counts.drop += 1
@@ -1010,12 +1072,15 @@ def run_scoped(args: argparse.Namespace, vault_root: Path) -> int:
         since_ms = since.timestamp() * 1000
         messages = [m for m in messages if m.internal_ms > since_ms]
     contacts = load_contacts(vault_root)
-    domains = vendor_domains(contacts, source)
+    watch = load_watchlists(vault_root)
+    domains = vendor_domains(contacts, source, watch)
     counts = RunCounts(pulled=len(messages))
     sections: list[str] = []
     kept: list[ParsedMessage] = []
     for message in messages:
-        classification = classify(message, contacts, source=source, known_domains=domains)
+        classification = classify(
+            message, contacts, source=source, known_domains=domains, watch=watch
+        )
         if classification.ingress == INGRESS_DROP:
             counts.drop += 1
             continue
@@ -1138,6 +1203,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     vault_root = args.vault if args.vault is not None else default_vault_root()
+    try:
+        load_watchlists(vault_root)  # fail before any Gmail call if the lists are broken
+    except RulesError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     source = args.source
     if args.query or args.since:
         return run_scoped(args, vault_root)

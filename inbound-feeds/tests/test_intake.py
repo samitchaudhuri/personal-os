@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -158,11 +159,16 @@ class TestContacts(unittest.TestCase):
 class TestClassify(unittest.TestCase):
     def setUp(self):
         self.contacts = intake.load_contacts(FIXTURE_VAULT)
-        self.domains = intake.vendor_domains(self.contacts, "ulc_gmail")
+        self.watch = intake.load_watchlists(FIXTURE_VAULT)
+        self.domains = intake.vendor_domains(self.contacts, "ulc_gmail", self.watch)
 
     def _classify(self, message: intake.ParsedMessage) -> intake.Classification:
         return intake.classify(
-            message, self.contacts, source="ulc_gmail", known_domains=self.domains
+            message,
+            self.contacts,
+            source="ulc_gmail",
+            known_domains=self.domains,
+            watch=self.watch,
         )
 
     def test_people_email_keep(self):
@@ -211,6 +217,7 @@ class TestClassify(unittest.TestCase):
             self.contacts,
             source="personal_gmail",
             known_domains=self.domains,
+            watch=self.watch,
         )
         self.assertEqual(result.ingress, "drop")
         self.assertEqual(result.reason, "cold_outreach")
@@ -355,6 +362,63 @@ class TestClassify(unittest.TestCase):
         )
         self.assertEqual(result.ingress, "borderline")
         self.assertEqual(result.reason, "attachment_pack")
+
+
+# The lists as they were hardcoded in intake.py before they moved into Intake Rules.md.
+OLD_FRANCHISE_DOMAINS = frozenset({"sequelbrands.com", "ultimatelongevitycenters.com"})
+OLD_SUBSTANCE = re.compile(
+    r"\b(decision|deadline|loi|letter of intent|site|build-?out|"
+    r"please (reply|confirm|review|advise)|need(s)? a reply|"
+    r"entity|formation|lease|compliance|franchise|counsel|invoice|"
+    r"amendment|operating agreement|articles of organization|"
+    r"holdco|opco)\b",
+    re.I,
+)
+
+
+class TestWatchlists(unittest.TestCase):
+    def test_live_and_fixture_rules_match_old_constants(self):
+        for root in (intake.default_vault_root(), FIXTURE_VAULT):
+            watch = intake.load_watchlists(root)
+            self.assertEqual(watch.domains, OLD_FRANCHISE_DOMAINS)
+            probes = [
+                "decision", "deadline", "LOI", "letter of intent", "site", "website",
+                "build-out", "buildout", "build out", "please reply", "Please Advise",
+                "need a reply", "needs a reply", "need reply", "entity", "entities",
+                "formation", "lease", "released", "compliance", "franchise",
+                "franchisee", "counsel", "invoice", "amendment", "operating agreement",
+                "articles of organization", "holdco", "holdcos", "opco", "opcode",
+            ]
+            for text in probes:
+                with self.subTest(root=str(root), text=text):
+                    self.assertEqual(
+                        bool(watch.subjects.search(f"about the {text} today")),
+                        bool(OLD_SUBSTANCE.search(f"about the {text} today")),
+                    )
+
+    def test_missing_heading_raises(self):
+        with self.assertRaises(intake.RulesError):
+            intake.parse_watchlists("# Intake Rules\n\n### Watched sender domains\n\n- a.com\n")
+
+    def test_empty_list_raises(self):
+        text = "### Watched sender domains\n\n- a.com\n\n### Watched subject words\n\nnothing\n"
+        with self.assertRaises(intake.RulesError):
+            intake.parse_watchlists(text)
+
+    def test_bad_domain_raises(self):
+        text = "### Watched sender domains\n\n- bob@a.com\n\n### Watched subject words\n\n- lease\n"
+        with self.assertRaises(intake.RulesError):
+            intake.parse_watchlists(text)
+
+    def test_edit_in_file_changes_matching(self):
+        text = (
+            "### Watched sender domains\n\nintro prose\n\n- New.Example\n\n"
+            "### Watched subject words\n\n- permit\n"
+        )
+        watch = intake.parse_watchlists(text)
+        self.assertEqual(watch.domains, frozenset({"new.example"}))
+        self.assertTrue(watch.subjects.search("Permit status"))
+        self.assertFalse(watch.subjects.search("permits"))
 
 
 class TestGmailParse(unittest.TestCase):
