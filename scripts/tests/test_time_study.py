@@ -208,5 +208,119 @@ class LedgerTests(unittest.TestCase):
         self.assertIn("50.0%", out)   # last week's Demand share
 
 
+class DepthTests(unittest.TestCase):
+    def test_old_types_map_to_depth(self):
+        self.assertEqual(ts.canon_depth("Mechanical"), "Shallow")
+        for t in ("Thinking", "Building", "Writing", "deep", "**Deep**"):
+            self.assertEqual(ts.canon_depth(t), "Deep")
+        self.assertIsNone(ts.canon_depth(""))
+        self.assertIsNone(ts.canon_depth("Chores"))
+
+    def test_deep_minutes_from_type_column(self):
+        a = analyze(PLAN)
+        self.assertEqual(a.deep, 45)  # Write memo is Thinking
+        self.assertEqual(a.rows[0].depth, "Shallow")
+
+    def test_depth_column_and_off_rows_are_not_deep(self):
+        text = PLAN.replace("| Type |", "| Depth |").replace("| Mechanical | 30m (adj: 38m) |", "| Deep | 30m (adj: 38m) |")
+        a = analyze(text)
+        self.assertEqual(a.deep, 30 + 45)
+        off = text.replace("| Thinking | 45m | Demand |", "| Deep | 45m | Off |")
+        self.assertEqual(analyze(off).deep, 30)
+
+    def test_bad_and_blank_depth(self):
+        a = analyze(PLAN.replace("| Thinking | 45m |", "| Chores | 45m |"))
+        self.assertTrue(any("Chores" in i for i in a.issues))
+        b = analyze(PLAN.replace("| Thinking | 45m |", "| | 45m |"))
+        self.assertTrue(any("no depth" in n for n in b.notes))
+        self.assertEqual(b.deep, 0)
+
+    def test_diary_has_no_deep_minutes(self):
+        self.assertIsNone(analyze(DIARY).deep)
+
+
+class EstimateAuditTests(unittest.TestCase):
+    def test_only_done_numbered_rows_with_estimate_are_logged(self):
+        a = analyze(PLAN)
+        rows = ts.est_entries_for(a, [])
+        self.assertEqual([r["Task"] for r in rows], ["Drill (plan row 1)"])
+        self.assertEqual(rows[0]["Depth"], "Shallow")
+        self.assertEqual(rows[0]["Actual"], "30m")
+        self.assertEqual(rows[0]["Ratio"], "1.00")
+        self.assertTrue(any("#2" in n and "no ✅" in n for n in a.notes))
+
+    def test_rerun_replaces_the_day_and_keeps_category(self):
+        a = analyze(PLAN)
+        old = [{"Date": "2026-11-06", "Task": "Drill (plan row 1)", "Type": "Mechanical",
+                "Category": "#task/personal", "Est.": "30m", "Actual": "40m", "Ratio": "1.33"},
+               {"Date": "2026-11-05", "Task": "Other", "Type": "Thinking", "Category": "#task/admin",
+                "Est.": "10m", "Actual": "10m", "Ratio": "1.00"}]
+        rows = ts.est_upsert(old, a.day, ts.est_entries_for(a, old))
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[-1]["Category"], "#task/personal")
+        self.assertEqual(rows[-1]["Ratio"], "1.00")
+
+    def test_modes(self):
+        r = [1.0, 1.0, 1.0, 1.0, 6.0]
+        self.assertAlmostEqual(ts.multiplier(r, "mean"), 2.0)
+        self.assertAlmostEqual(ts.multiplier(r, "median"), 1.0)
+        self.assertAlmostEqual(ts.multiplier(r, "capped_mean", 3.0), 1.4)
+        self.assertAlmostEqual(ts.multiplier(r, "capped_mean", 2.0), 1.2)
+        with self.assertRaises(ValueError):
+            ts.multiplier(r, "mode")
+
+    def _entries(self):
+        def e(day, typ, ratio):
+            return {"Date": day, "Task": "t", "Type": typ, "Category": "", "Est.": "10m",
+                    "Actual": "10m", "Ratio": ratio}
+        rows = [e("2026-11-1%d" % i, "Mechanical", "4.00" if i == 0 else "1.00") for i in range(6)]
+        rows += [e("2026-11-10", "Thinking", "2.00"), e("2026-11-11", "Building", "2.00")]
+        rows += [e("2026-10-01", "Mechanical", "9.00")]  # outside the 3-week window
+        return rows
+
+    def test_window_floor_and_old_type_mapping(self):
+        m = ts.multipliers(self._entries())
+        self.assertEqual(m["end"], dt.date(2026, 11, 15))
+        self.assertEqual(m["start"], dt.date(2026, 10, 25))
+        sh, dp = m["rows"]["Shallow"], m["rows"]["Deep"]
+        self.assertEqual(sh["n"], 6)
+        self.assertAlmostEqual(sh["multiplier"], (3.0 + 5) / 6)  # 4.00 clipped at 3.0
+        self.assertAlmostEqual(sh["mean"], 1.5)
+        self.assertEqual(dp["n"], 2)
+        self.assertEqual(dp["multiplier"], 1.0)  # under five samples
+
+    def test_ledger_round_trip_renames_type_header_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "Estimate Audit.md"
+            rows = ["| Date | Task | Type | Category | Est. | Actual | Ratio |", "|---|---|---|---|---|---|---|"]
+            for x in self._entries():
+                rows.append("| " + " | ".join(x[c] for c in ("Date", "Task", "Type", "Category", "Est.", "Actual", "Ratio")) + " |")
+            path.write_text("# Estimate Audit\n\nIntro.\n\n## Summary\n\nold\n\n## Raw Log\n\n" + "\n".join(rows) + "\n",
+                            encoding="utf-8")
+            head, entries = ts.read_ledger(path, "# Estimate Audit")
+            ts.write_est_ledger(path, head, entries, "median")
+            text = path.read_text(encoding="utf-8")
+            self.assertIn("Intro.", text)
+            self.assertNotIn("\nold\n", text)
+            self.assertIn("| Date | Task | Depth |", text)
+            self.assertIn("| 2026-11-10 | t | Mechanical |", text)  # old rows keep their type
+            self.assertIn("| Shallow | 1.00x | 6 |", text)
+            self.assertIn("median", text)
+
+
+class DeepLedgerTests(unittest.TestCase):
+    def test_entry_and_week_report_carry_deep_hours(self):
+        self.assertEqual(ts.entry_for(analyze(PLAN))["Deep"], "45")
+        self.assertEqual(ts.entry_for(analyze(DIARY))["Deep"], "")
+
+        def e(day, deep):
+            return {"Date": day, "Demand": "300", "Business": "100", "Distraction": "0", "Delusion": "0",
+                    "Off": "0", "Deep": deep, "Window": "400", "Source": "plan", "Flags": "clean"}
+        entries = [e("2026-10-27", "60"), e("2026-11-02", "120"), e("2026-11-03", "180"), e("2026-11-04", "")]
+        out = ts.week_report(entries, dt.date(2026, 11, 2), dt.date(2026, 11, 8))
+        self.assertIn("Deep hours: 5.0 over 2 days with Depth, 2.5 a day, against 1.0 last week.", out)
+        self.assertIn("Deep hrs/day", ts.render_summary(entries))
+
+
 if __name__ == "__main__":
     unittest.main()

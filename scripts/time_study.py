@@ -1,18 +1,24 @@
 #!/usr/bin/env python3
-"""Quadrant time study from the daily plan table.
+"""Time study from the daily plan table.
 
-The plan table in a daily note carries Quadrant, Start and End columns. This
-script totals minutes per quadrant, checks the log for skipped entries, and
-keeps one row per day in vault/Agent/Workflows/Time Study.md so the numbers
-outlive the daily notes that the weekly review deletes.
+Each plan row in a daily note logs Est., Start, End, Quadrant and Depth. This
+script checks the log for skipped entries and keeps two ledgers that outlive
+the daily notes the weekly review deletes:
 
-    time_study.py check  vault/Daily/2026-11-06.md [--window 06:00-21:00]
-    time_study.py log    vault/Daily/2026-11-06.md [--window ...] [--dry-run]
-    time_study.py week   --from 2026-10-26 --to 2026-10-30
+- Quadrant Audit.md, one row per day: minutes per quadrant, Off and Deep.
+- Estimate Audit.md, one row per finished task: estimate, actual and ratio,
+  with a Summary of multipliers per Depth for Daily Planning step 8.
 
-Dailies written before the switch have no Quadrant column. For those, `check`
-and `log` fall back to the old Action Diary table and count each tagged row as
-30 minutes.
+    time_study.py check        vault/Daily/2026-11-06.md [--window 06:00-21:00]
+    time_study.py log          vault/Daily/2026-11-06.md [--window ...] [--dry-run]
+    time_study.py week         --from 2026-10-26 --to 2026-10-30
+    time_study.py multipliers  [--mode capped_mean|mean|median] [--cap 3.0] [--dry-run]
+
+Depth is Shallow or Deep, after Cal Newport. The old cognitive types are mapped
+when read: Mechanical is Shallow, and Thinking, Building and Writing are Deep.
+
+Dailies written before the plan table carried a Quadrant column fall back to
+the old Action Diary table, which counts each tagged row as 30 minutes.
 """
 
 from __future__ import annotations
@@ -21,6 +27,7 @@ import argparse
 import datetime as dt
 import os
 import re
+import statistics
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -31,10 +38,27 @@ TARGETS = {"Demand": 60, "Business": 20, "Distraction": 10, "Delusion": 10}
 GAP_MIN = 15
 DIARY_SLOT = 30
 REPO = Path(__file__).resolve().parent.parent
-LEDGER = REPO / "vault" / "Agent" / "Workflows" / "Time Study.md"
-LEDGER_COLS = ["Date", *QUADS, "Off", "Window", "Source", "Flags"]
+WORKFLOWS = REPO / "vault" / "Agent" / "Workflows"
+LEDGER = WORKFLOWS / "Quadrant Audit.md"
+LEDGER_COLS = ["Date", *QUADS, "Off", "Deep", "Window", "Source", "Flags"]
 SUMMARY_MARK = "## Summary"
 RAW_MARK = "## Raw Log"
+
+# Depth, after Cal Newport's Deep Work. Old cognitive types map on read.
+DEPTHS = ["Shallow", "Deep"]
+DEPTH_MAP = {"shallow": "Shallow", "deep": "Deep", "mechanical": "Shallow",
+             "thinking": "Deep", "building": "Deep", "writing": "Deep"}
+
+# Estimate audit. A day's total follows the mean, but wall-clock noise, such
+# as a drill logged at 90m against 30m, inflates it, so the default clips each
+# ratio at MULT_CAP before averaging.
+EST_LEDGER = WORKFLOWS / "Estimate Audit.md"
+EST_COLS = ["Date", "Task", "Depth", "Category", "Est.", "Actual", "Ratio"]
+MULT_MODES = ("capped_mean", "mean", "median")
+MULT_MODE = "capped_mean"
+MULT_CAP = 3.0
+MULT_WINDOW_DAYS = 21
+MULT_MIN_SAMPLES = 5
 
 
 # ---------------------------------------------------------------- parsing
@@ -127,13 +151,27 @@ def clock(minutes: int) -> str:
     return f"{minutes // 60:02d}:{minutes % 60:02d}"
 
 
-def clean_label(task: str) -> str:
+def clean_label(task: str, limit: int | None = 60) -> str:
     s = re.sub(r"\[\[[^\]]*?\\?\|([^\]]*)\]\]", r"\1", task)
     s = re.sub(r"\[\[([^\]]*)\]\]", r"\1", s)
     s = re.sub(r"`[^`]*`", "", s)
     s = re.sub(r"[*~✅]", "", s)
     s = re.sub(r"\s+", " ", s).strip(" ,")
-    return s[:60]
+    return s[:limit] if limit else s
+
+
+def task_label(task: str) -> str:
+    """Full task text for the estimate ledger: wikilinks unwrapped, `ids` kept."""
+    s = re.sub(r"\[\[[^\]]*?\\?\|([^\]]*)\]\]", r"\1", task)
+    s = re.sub(r"\[\[([^\]]*)\]\]", r"\1", s)
+    s = re.sub(r"[*~✅]", "", s).replace("\\|", "/")
+    return re.sub(r"\s+", " ", s).strip(" ,")
+
+
+def canon_depth(raw: str) -> str | None:
+    """Shallow, Deep, or None when blank or unknown. Old cognitive types map."""
+    word = re.sub(r"[*_`]", "", raw).strip().split(" ")[0].lower() if raw.strip() else ""
+    return DEPTH_MAP.get(word)
 
 
 def canon_quadrant(raw: str) -> tuple[str | None, bool]:
@@ -159,6 +197,9 @@ class Row:
     end: int
     quad: str | None
     est: int | None
+    depth: str | None = None
+    done: bool = False
+    task: str = ""
 
     @property
     def minutes(self) -> int:
@@ -187,6 +228,13 @@ class Analysis:
     @property
     def logged(self) -> int:
         return sum(self.minutes[q] for q in QUADS)
+
+    @property
+    def deep(self) -> int | None:
+        """Tagged minutes on Deep rows; None for the old diary, which has no depth."""
+        if self.source != "plan":
+            return None
+        return sum(r.minutes for r in self.rows if r.depth == "Deep" and r.quad in QUADS)
 
     @property
     def clean(self) -> bool:
@@ -253,6 +301,7 @@ def analyze_plan(lines: list[str], day: dt.date, window: tuple[int, int] | None)
     if None in (i_task, i_start, i_end, i_quad):
         return None
     i_num, i_time, i_est = col("#"), col("time"), col("est")
+    i_depth = col("depth", "type")
     a = Analysis(day=day, source="plan")
     usable: list[Row] = []
 
@@ -299,7 +348,15 @@ def analyze_plan(lines: list[str], day: dt.date, window: tuple[int, int] | None)
         elif quad is None:
             a.issues.append(f"{who}: {clock(ps[0])} to {clock(pe[0])} has no quadrant")
         est = parse_duration(cell(cells, i_est)) if i_est is not None else None
-        row = Row(label, num, ps[0], pe[0], quad, est)
+        raw_depth = cell(cells, i_depth)
+        depth = canon_depth(raw_depth)
+        if raw_depth.strip() and depth is None:
+            a.issues.append(f"{who}: depth {raw_depth!r} is not Shallow or Deep")
+        elif depth is None and num.isdigit() and quad != "Off":
+            a.notes.append(f"{who}: no depth, counted as Shallow")
+        if num.isdigit() and est and not done:
+            a.notes.append(f"{who}: has times but no ✅, so it stays out of the estimate audit until marked done")
+        row = Row(label, num, ps[0], pe[0], quad, est, depth, done, task)
         usable.append(row)
         if quad:
             a.minutes[quad] += row.minutes
@@ -400,14 +457,17 @@ def report(a: Analysis, path: Path, evidence: bool) -> str:
     out.append(f"{'Off':<12}{a.minutes['Off']:>5}m")
     if a.untagged:
         out.append(f"{'Untagged':<12}{a.untagged:>5}m")
+    if a.deep is not None:
+        out.append(f"{'Deep':<12}{a.deep:>5}m {pct(a.deep, a.logged):>7}   of tagged minutes")
     if a.window_minutes:
         out.append(f"Covered {a.covered}m of {a.window_minutes}m = {pct(a.covered, a.window_minutes)}")
     out.append("```")
     if a.rows:
-        out.append("Row minutes, for velocity:")
+        out.append("Row minutes, for the estimate audit:")
         for r in a.rows:
             est = f"est {r.est}m" if r.est else "est —"
-            out.append(f"  {clock(r.start)}–{clock(r.end)} {r.minutes:>3}m  {est:<9} {r.quad or '?':<11} #{r.num} {r.label}")
+            out.append(f"  {clock(r.start)}–{clock(r.end)} {r.minutes:>3}m  {est:<9} {r.quad or '?':<11} "
+                       f"{r.depth or '—':<8}#{r.num} {r.label}")
     if a.not_executed:
         out.append(f"Not executed: {a.not_executed} plan rows have no Start and End.")
     if a.gaps:
@@ -450,9 +510,9 @@ def flags_for(a: Analysis) -> str:
 
 # ----------------------------------------------------------------- ledger
 
-def read_ledger(path: Path) -> tuple[str, list[dict[str, str]]]:
+def read_ledger(path: Path, title: str = "# Quadrant Audit") -> tuple[str, list[dict[str, str]]]:
     if not path.exists():
-        return "# Time Study\n", []
+        return f"{title}\n", []
     text = path.read_text(encoding="utf-8")
     head = text.split(f"\n{SUMMARY_MARK}")[0].rstrip() + "\n"
     raw = text.split(f"\n{RAW_MARK}", 1)
@@ -478,7 +538,14 @@ def totals(entries: list[dict[str, str]]) -> dict[str, int]:
     t["Off"] = sum(mins(e, "Off") for e in entries)
     t["Window"] = sum(mins(e, "Window") for e in entries)
     t["Days"] = len(entries)
+    deep_days = [e for e in entries if str(e.get("Deep", "")).strip().isdigit()]
+    t["Deep"] = sum(mins(e, "Deep") for e in deep_days)
+    t["DeepDays"] = len(deep_days)
     return t
+
+
+def deep_per_day(t: dict[str, int]) -> str:
+    return f"{t['Deep'] / t['DeepDays'] / 60:.1f}" if t["DeepDays"] else "n/a"
 
 
 def render_summary(entries: list[dict[str, str]]) -> str:
@@ -501,7 +568,8 @@ def render_summary(entries: list[dict[str, str]]) -> str:
     lines.append(f"{'Logged hrs':<13}" + "".join(f"{sum(t[x] for x in QUADS) / 60:>10.1f}" for _, t in periods))
     lines.append(f"{'Coverage':<13}" + "".join(
         f"{pct(sum(t[x] for x in QUADS) + t['Off'], t['Window']):>10}" for _, t in periods))
-    return f"_Through {latest}. Shares are of tagged minutes and exclude Off. Coverage is tagged plus Off minutes over the logged window._\n\n```\n" + "\n".join(lines) + "\n```"
+    lines.append(f"{'Deep hrs/day':<13}" + "".join(f"{deep_per_day(t):>10}" for _, t in periods))
+    return f"_Through {latest}. Shares are of tagged minutes and exclude Off. Coverage is tagged plus Off minutes over the logged window. Deep hours per day average only the days that logged Depth._\n\n```\n" + "\n".join(lines) + "\n```"
 
 
 def write_ledger(path: Path, head: str, entries: list[dict[str, str]]) -> None:
@@ -515,7 +583,7 @@ def write_ledger(path: Path, head: str, entries: list[dict[str, str]]) -> None:
 
 def entry_for(a: Analysis) -> dict[str, str]:
     e = {"Date": a.day.isoformat(), "Off": str(a.minutes["Off"]), "Window": str(a.window_minutes),
-         "Source": a.source, "Flags": flags_for(a)}
+         "Source": a.source, "Flags": flags_for(a), "Deep": "" if a.deep is None else str(a.deep)}
     for q in QUADS:
         e[q] = str(a.minutes[q])
     return e
@@ -541,10 +609,124 @@ def week_report(entries: list[dict[str, str]], start: dt.date, end: dt.date) -> 
         lines.append(f"{q:<13}{t[q]:>6}{pct(t[q], tl):>9}{TARGETS[q]:>7}%{pct(p[q], pl) if pl else 'n/a':>9}")
     out = [f"{start} to {end}: {t['Days']} days, {tl / 60:.1f} tagged hours, "
            f"coverage {pct(tl + t['Off'], t['Window'])}.", "```", *lines, "```"]
+    if t["DeepDays"]:
+        prior = f", against {p['Deep'] / 60:.1f} last week" if p["DeepDays"] else ""
+        out.append(f"Deep hours: {t['Deep'] / 60:.1f} over {t['DeepDays']} day{'s' if t['DeepDays'] != 1 else ''} with Depth, "
+                   f"{deep_per_day(t)} a day{prior}.")
     odd = [x for x in cur if x.get("Flags") not in ("clean", "")]
     for x in odd:
         out.append(f"{x['Date']} ({x['Source']}): {x['Flags']}")
     return "\n".join(out)
+
+
+# -------------------------------------------------------- estimate audit
+
+def est_entries_for(a: Analysis, existing: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Ledger rows for numbered plan rows marked done with an estimate and both times.
+
+    A Category already logged for the same date and plan row is kept, since the
+    script cannot see the source task's tag.
+    """
+    day = a.day.isoformat()
+    cats = {}
+    for e in existing:
+        m = re.search(r"plan row (\d+)", e.get("Task", ""))
+        if e.get("Date") == day and m:
+            cats[m[1]] = e.get("Category", "—") or "—"
+    out = []
+    for r in a.rows:
+        if not (r.num.isdigit() and r.done and r.est):
+            continue
+        out.append({"Date": day, "Task": f"{task_label(r.task)} (plan row {r.num})",
+                    "Depth": r.depth or "Shallow", "Category": cats.get(r.num, "—"),
+                    "Est.": f"{r.est}m", "Actual": f"{r.minutes}m", "Ratio": f"{r.minutes / r.est:.2f}"})
+    return out
+
+
+def est_upsert(entries: list[dict[str, str]], day: dt.date, new: list[dict[str, str]]) -> list[dict[str, str]]:
+    return [e for e in entries if e.get("Date") != day.isoformat()] + new
+
+
+def est_depth(e: dict[str, str]) -> str | None:
+    """Depth of a ledger row; rows logged before 2026-11-18 carry a Type instead."""
+    return canon_depth(e.get("Depth") or e.get("Type") or "")
+
+
+def multiplier(ratios: list[float], mode: str = MULT_MODE, cap: float = MULT_CAP) -> float:
+    if mode == "mean":
+        return statistics.mean(ratios)
+    if mode == "median":
+        return statistics.median(ratios)
+    if mode == "capped_mean":
+        return statistics.mean(min(r, cap) for r in ratios)
+    raise ValueError(f"unknown mode {mode!r}, expected one of {', '.join(MULT_MODES)}")
+
+
+def multipliers(entries: list[dict[str, str]], mode: str = MULT_MODE, cap: float = MULT_CAP,
+                days: int = MULT_WINDOW_DAYS, min_samples: int = MULT_MIN_SAMPLES) -> dict:
+    """Per-Depth multiplier over the window ending at the latest logged date."""
+    dated = []
+    for e in entries:
+        try:
+            dated.append((dt.date.fromisoformat(e["Date"]), e))
+        except (KeyError, ValueError):
+            continue
+    if not dated:
+        return {"start": None, "end": None, "rows": {}}
+    end = max(d for d, _ in dated)
+    start = end - dt.timedelta(days=days)
+    rows = {}
+    for depth in DEPTHS:
+        ratios, last = [], None
+        for d, e in dated:
+            if d < start or est_depth(e) != depth:
+                continue
+            try:
+                ratios.append(float(e.get("Ratio", "")))
+            except ValueError:
+                continue
+            last = max(last, d) if last else d
+        applied = multiplier(ratios, mode, cap) if len(ratios) >= min_samples else 1.0
+        rows[depth] = {"n": len(ratios), "multiplier": applied,
+                       "mean": statistics.mean(ratios) if ratios else None,
+                       "median": statistics.median(ratios) if ratios else None,
+                       "last": last}
+    return {"start": start, "end": end, "rows": rows}
+
+
+def render_est_summary(m: dict, mode: str = MULT_MODE, cap: float = MULT_CAP) -> str:
+    if not m["rows"]:
+        return "_No tasks logged yet._"
+    fmt = lambda v: f"{v:.2f}" if v is not None else "—"  # noqa: E731
+    lines = ["| Depth | Multiplier | Samples | Mean | Median | Last Updated |", "|---|---|---|---|---|---|"]
+    for depth in DEPTHS:
+        r = m["rows"][depth]
+        lines.append(f"| {depth} | {r['multiplier']:.2f}x | {r['n']} | {fmt(r['mean'])} | {fmt(r['median'])} | "
+                     f"{r['last'] or '—'} |")
+    how = f"capped mean, each ratio clipped at {cap:g}" if mode == "capped_mean" else mode
+    return ("\n".join(lines) + f"\n\n_Rolling window {m['start']} → {m['end']}, {how}. "
+            f"Depths with fewer than {MULT_MIN_SAMPLES} samples stay at 1.0x. Rows logged before 2026-11-18 "
+            "carry the old cognitive type, read as Shallow for Mechanical and Deep for Thinking, Building and Writing._")
+
+
+def write_est_ledger(path: Path, head: str, entries: list[dict[str, str]],
+                     mode: str = MULT_MODE, cap: float = MULT_CAP) -> dict:
+    m = multipliers(entries, mode, cap)
+    rows = ["| " + " | ".join(EST_COLS) + " |", "|" + "---|" * len(EST_COLS)]
+    for e in entries:
+        vals = dict(e, Depth=e.get("Depth") or e.get("Type", ""))
+        rows.append("| " + " | ".join(str(vals.get(c, "")) for c in EST_COLS) + " |")
+    body = (f"{head}\n{SUMMARY_MARK}\n\n{render_est_summary(m, mode, cap)}\n\n{RAW_MARK}\n\n"
+            + "\n".join(rows) + "\n")
+    path.write_text(body, encoding="utf-8")
+    return m
+
+
+def multiplier_line(m: dict) -> str:
+    if not m["rows"]:
+        return "No tasks in the estimate ledger."
+    parts = [f"{d} {r['multiplier']:.2f}x from {r['n']} samples" for d, r in m["rows"].items()]
+    return f"Multipliers {m['start']} → {m['end']}: " + ", ".join(parts) + "."
 
 
 # -------------------------------------------------------------------- cli
@@ -552,6 +734,12 @@ def week_report(entries: list[dict[str, str]], start: dt.date, end: dt.date) -> 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def mult_args(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--est-ledger", type=Path, default=EST_LEDGER)
+        p.add_argument("--mode", choices=MULT_MODES, default=MULT_MODE)
+        p.add_argument("--cap", type=float, default=MULT_CAP, help="ratio clip for capped_mean")
+
     for name in ("check", "log"):
         p = sub.add_parser(name)
         p.add_argument("daily", type=Path)
@@ -560,15 +748,28 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--ledger", type=Path, default=LEDGER)
         if name == "log":
             p.add_argument("--dry-run", action="store_true")
+            mult_args(p)
     w = sub.add_parser("week")
     w.add_argument("--from", dest="start", required=True, type=dt.date.fromisoformat)
     w.add_argument("--to", dest="end", required=True, type=dt.date.fromisoformat)
     w.add_argument("--ledger", type=Path, default=LEDGER)
+    mp = sub.add_parser("multipliers")
+    mp.add_argument("--dry-run", action="store_true", help="print without rewriting the Summary")
+    mult_args(mp)
     args = ap.parse_args(argv)
 
     if args.cmd == "week":
         _, entries = read_ledger(args.ledger)
         print(week_report(entries, args.start, args.end))
+        return 0
+
+    if args.cmd == "multipliers":
+        head, entries = read_ledger(args.est_ledger, "# Estimate Audit")
+        if args.dry_run:
+            print(render_est_summary(multipliers(entries, args.mode, args.cap), args.mode, args.cap))
+            return 0
+        m = write_est_ledger(args.est_ledger, head, entries, args.mode, args.cap)
+        print(render_est_summary(m, args.mode, args.cap))
         return 0
 
     a = analyze_file(args.daily, parse_window(args.window))
@@ -577,13 +778,19 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if a.clean else 1
     head, entries = read_ledger(args.ledger)
     new = entry_for(a)
+    est_head, est_entries = read_ledger(args.est_ledger, "# Estimate Audit")
+    tasks = est_entries_for(a, est_entries)
     if args.dry_run:
         print(f"Would write: {new}")
+        for t in tasks:
+            print(f"Would log task: {t}")
         return 0
     write_ledger(args.ledger, head, upsert(entries, new))
-    print(f"Ledger row for {a.day} written ({new['Flags']}). Rerun after fixing the log to replace it.")
+    print(f"Quadrant row for {a.day} written ({new['Flags']}). Rerun after fixing the log to replace it.")
+    m = write_est_ledger(args.est_ledger, est_head, est_upsert(est_entries, a.day, tasks), args.mode, args.cap)
+    print(f"Estimate rows for {a.day}: {len(tasks)} finished tasks with an estimate and times.")
+    print(multiplier_line(m))
     return 0
-
 
 if __name__ == "__main__":
     sys.exit(main())

@@ -46,4 +46,8 @@ if echo "$STAGED" | grep -q '^inbound-feeds/'; then
   run_tool_tests "inbound-feeds" "inbound-feeds"
 fi
 
+if echo "$STAGED" | grep -q '^scripts/'; then
+  run_tool_tests "scripts" "scripts"
+fi
+
 exit 0
