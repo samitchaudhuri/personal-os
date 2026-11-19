@@ -1,7 +1,8 @@
 """Live Calendar read for Daily Planning.
 
 Lists today's events on ULC and Personal Google calendars using Desktop
-OAuth tokens from oauth_loop.py. Prints timed events, all-day events, free
+OAuth tokens from oauth_loop.py. Each account's primary calendar is read, plus
+any shared calendars named in EXTRA_CALENDARS. Prints timed events, all-day events, free
 blocks, and overlaps. Does not Store events into the vault.
 """
 
@@ -13,18 +14,26 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import oauth_loop as loop
 
-CALENDAR_EVENTS_URL = (
-    "https://www.googleapis.com/calendar/v3/calendars/primary/events"
-)
+CALENDAR_API = "https://www.googleapis.com/calendar/v3"
+CALENDAR_EVENTS_URL = f"{CALENDAR_API}/calendars/primary/events"
+CALENDAR_LIST_URL = f"{CALENDAR_API}/users/me/calendarList"
 DEFAULT_DAY_START = time(8, 0)
 DEFAULT_DAY_END = time(18, 0)
 ACCOUNT_FOR_SOURCE = {
     loop.SOURCE_ULC_CALENDAR: "ulc",
     loop.SOURCE_PERSONAL_CALENDAR: "personal",
+}
+# Shared calendars to read on top of each account's primary calendar, matched
+# by the name shown in Google Calendar. Franchise-wide events, such as the ULC
+# system-wide calls, live only on the owner calendar and never reach primary.
+EXTRA_CALENDARS: dict[str, tuple[str, ...]] = {
+    loop.SOURCE_ULC_CALENDAR: ("ULC Franchise Owner Calendar",),
+    loop.SOURCE_PERSONAL_CALENDAR: (),
 }
 
 
@@ -201,11 +210,64 @@ def load_calendar_credentials(source: str, config_dir: Path | None = None) -> An
     return loop.refresh_if_needed(creds)
 
 
+def events_url(calendar_id: str) -> str:
+    if calendar_id == "primary":
+        return CALENDAR_EVENTS_URL
+    return f"{CALENDAR_API}/calendars/{quote(calendar_id, safe='')}/events"
+
+
+def check_status(status: int, what: str) -> None:
+    if status in (401, 403):
+        raise AuthError(
+            f"{what} returned {status}. "
+            "Run ./oauth_loop.py --source ulc_calendar --force"
+        )
+    if status != 200:
+        raise RuntimeError(f"{what} returned {status}")
+
+
+def list_calendar_ids(session: Any) -> dict[str, str]:
+    """Map each subscribed calendar's display name to its id."""
+    found: dict[str, str] = {}
+    page_token: str | None = None
+    while True:
+        query = {"pageToken": page_token} if page_token else {}
+        response = session.get(CALENDAR_LIST_URL, params=query)
+        check_status(int(response.status_code), "Calendar list")
+        payload = response.json()
+        for item in payload.get("items") or []:
+            if isinstance(item, dict) and item.get("summary") and item.get("id"):
+                found.setdefault(str(item["summary"]), str(item["id"]))
+        page_token = payload.get("nextPageToken")
+        if not page_token:
+            return found
+
+
+def extra_calendar_ids(session: Any, source: str) -> list[str]:
+    """Resolve EXTRA_CALENDARS names to ids; warn on stderr for missing ones."""
+    names = EXTRA_CALENDARS.get(source, ())
+    if not names:
+        return []
+    by_name = list_calendar_ids(session)
+    ids: list[str] = []
+    for name in names:
+        if name in by_name:
+            ids.append(by_name[name])
+        else:
+            print(
+                f"warning: {source} is not subscribed to '{name}'; "
+                "its events are not in this report",
+                file=sys.stderr,
+            )
+    return ids
+
+
 def list_events(
     session: Any,
     *,
     window_start: datetime,
     window_end: datetime,
+    calendar_id: str = "primary",
 ) -> list[Mapping[str, Any]]:
     params = {
         "timeMin": rfc3339(window_start),
@@ -220,15 +282,8 @@ def list_events(
         query = dict(params)
         if page_token:
             query["pageToken"] = page_token
-        response = session.get(CALENDAR_EVENTS_URL, params=query)
-        status = int(response.status_code)
-        if status in (401, 403):
-            raise AuthError(
-                f"Calendar events returned {status}. "
-                "Run ./oauth_loop.py --source ulc_calendar --force"
-            )
-        if status != 200:
-            raise RuntimeError(f"Calendar events returned {status}")
+        response = session.get(events_url(calendar_id), params=query)
+        check_status(int(response.status_code), "Calendar events")
         payload = response.json()
         for item in payload.get("items") or []:
             if isinstance(item, dict):
@@ -253,12 +308,36 @@ def pull_source(
         session = loop.authorized_session(creds)
     account = ACCOUNT_FOR_SOURCE[source]
     parsed: list[CalEvent] = []
-    for resource in list_events(
-        session, window_start=window_start, window_end=window_end
-    ):
-        event = parse_event(resource, account=account, source=source, tz=tz)
-        if event is not None:
-            parsed.append(event)
+    seen: set[str] = set()
+    calendar_ids = ["primary", *extra_calendar_ids(session, source)]
+    for calendar_id in calendar_ids:
+        for resource in list_events(
+            session,
+            window_start=window_start,
+            window_end=window_end,
+            calendar_id=calendar_id,
+        ):
+            # An event on a shared calendar that also invites you shows up on
+            # both calendars with the same iCalUID; keep the first copy.
+            key = str(resource.get("iCalUID") or resource.get("id") or "")
+            if key:
+                if key in seen:
+                    continue
+                seen.add(key)
+            organizer_info = resource.get("organizer") or {}
+            if calendar_id != "primary" and organizer_info.get("self"):
+                # On a shared calendar, organizer.self means the shared
+                # calendar itself organized the event, not you. Drop the flag
+                # so the report names that calendar instead of "you".
+                resource = {
+                    **resource,
+                    "organizer": {
+                        k: v for k, v in organizer_info.items() if k != "self"
+                    },
+                }
+            event = parse_event(resource, account=account, source=source, tz=tz)
+            if event is not None:
+                parsed.append(event)
     return parsed
 
 

@@ -149,11 +149,19 @@ A message that Filter keeps or marks borderline becomes a `##` section inside `M
 ./.venv/bin/python calendar_read.py --date 2026-08-13
 ```
 
-Daily Planning runs this at sequence time. It reads primary calendars for
+Daily Planning runs this at sequence time. It reads the primary calendar for
 every calendar token that exists (ULC and Personal), then prints timed
 events, all-day events, free blocks from 08:00–18:00 local, and overlaps.
 It does not write the vault. Missing tokens exit 2 with an oauth_loop hint.
 Auth errors exit 1 with `--force`.
+
+Some meetings never reach a primary calendar. ULC posts its system-wide calls
+to the shared ULC Franchise Owner Calendar, so the script also reads every
+calendar named in `EXTRA_CALENDARS` for that account, matched by its name in
+Google Calendar. If the account stops being subscribed to a named calendar,
+the script prints a warning on stderr and still reports the primary calendar.
+An event that sits on both calendars is listed once, and a shared calendar's
+own events show that calendar as the organizer.
 
 ## Spec & tests
 
@@ -209,6 +217,9 @@ folders
 with the full `calendar.readonly` URI
 - Free blocks subtract timed events from 08:00–18:00; adjacent events do not
 count as conflicts; cancelled events are skipped
+- ULC reads the ULC Franchise Owner Calendar on top of primary, and Personal
+reads primary only; a missing shared calendar warns without failing, and an
+event on both calendars appears once
 - Missing calendar token exits 2; mocked Calendar 401 exits 1 with a
 `--force` hint
 

@@ -263,6 +263,101 @@ class TestRender(unittest.TestCase):
         self.assertNotIn("description", text.lower().split("holiday")[0][-40:])
 
 
+SHARED_ID = "c_owner@group.calendar.google.com"
+
+
+def _resource(event_id: str, summary: str, hour: int, **extra) -> dict:
+    resource = {
+        "id": event_id,
+        "iCalUID": f"{event_id}@google.com",
+        "summary": summary,
+        "start": {"dateTime": f"2026-08-13T{hour:02d}:00:00-07:00"},
+        "end": {"dateTime": f"2026-08-13T{hour + 1:02d}:00:00-07:00"},
+    }
+    resource.update(extra)
+    return resource
+
+
+def _fake_session(calendars: list[dict], events_by_url: dict[str, list[dict]]):
+    """Mock session that serves calendarList and per-calendar events."""
+
+    def get(url, params=None):
+        if url == cal.CALENDAR_LIST_URL:
+            return Mock(status_code=200, json=lambda: {"items": calendars})
+        items = events_by_url.get(url, [])
+        return Mock(status_code=200, json=lambda: {"items": items})
+
+    session = Mock()
+    session.get.side_effect = get
+    return session
+
+
+class TestExtraCalendars(unittest.TestCase):
+    def _pull(self, session, source="ulc_calendar"):
+        return cal.pull_source(source, day=DAY, tz=TZ, session=session)
+
+    def test_ulc_reads_franchise_owner_calendar(self):
+        session = _fake_session(
+            [
+                {"id": "me@ulc.com", "summary": "me@ulc.com", "primary": True},
+                {"id": SHARED_ID, "summary": "ULC Franchise Owner Calendar"},
+            ],
+            {
+                cal.CALENDAR_EVENTS_URL: [_resource("a", "ADP call", 14)],
+                cal.events_url(SHARED_ID): [_resource("b", "System-wide call", 11)],
+            },
+        )
+        titles = sorted(event.summary for event in self._pull(session))
+        self.assertEqual(titles, ["ADP call", "System-wide call"])
+
+    def test_shared_calendar_id_is_url_encoded(self):
+        self.assertIn("c_owner%40group.calendar.google.com", cal.events_url(SHARED_ID))
+        self.assertEqual(cal.events_url("primary"), cal.CALENDAR_EVENTS_URL)
+
+    def test_shared_calendar_organizer_is_calendar_not_you(self):
+        organizer = {
+            "email": SHARED_ID,
+            "displayName": "ULC Franchise Owner Calendar",
+            "self": True,
+        }
+        session = _fake_session(
+            [{"id": SHARED_ID, "summary": "ULC Franchise Owner Calendar"}],
+            {
+                cal.events_url(SHARED_ID): [
+                    _resource("b", "System-wide call", 11, organizer=organizer)
+                ]
+            },
+        )
+        (event,) = self._pull(session)
+        self.assertEqual(event.organizer, "ULC Franchise Owner Calendar")
+
+    def test_event_on_both_calendars_listed_once(self):
+        same = _resource("b", "System-wide call", 11)
+        session = _fake_session(
+            [{"id": SHARED_ID, "summary": "ULC Franchise Owner Calendar"}],
+            {cal.CALENDAR_EVENTS_URL: [same], cal.events_url(SHARED_ID): [same]},
+        )
+        self.assertEqual(len(self._pull(session)), 1)
+
+    def test_missing_shared_calendar_warns_and_keeps_primary(self):
+        session = _fake_session(
+            [], {cal.CALENDAR_EVENTS_URL: [_resource("a", "ADP call", 14)]}
+        )
+        with patch("sys.stderr", StringIO()) as err:
+            events = self._pull(session)
+        self.assertEqual([event.summary for event in events], ["ADP call"])
+        self.assertIn("ULC Franchise Owner Calendar", err.getvalue())
+
+    def test_personal_reads_primary_only(self):
+        session = _fake_session(
+            [{"id": SHARED_ID, "summary": "ULC Franchise Owner Calendar"}],
+            {cal.CALENDAR_EVENTS_URL: [_resource("a", "Dentist", 9)]},
+        )
+        self._pull(session, source="personal_calendar")
+        urls = [call.args[0] for call in session.get.call_args_list]
+        self.assertEqual(urls, [cal.CALENDAR_EVENTS_URL])
+
+
 class TestCli(unittest.TestCase):
     def test_missing_token_exits_2(self):
         with tempfile.TemporaryDirectory() as tmp:
