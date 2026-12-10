@@ -18,13 +18,14 @@ DURATIONS = ms.load_yaml("durations.yaml")
 SITES = ms.load_yaml("sites.yaml")
 # JUNCTION holds the real inputs, with the VIP start the site fixed. DERIVED leaves that date out, so the chain from the
 # kickoff derives it; with the kickoff on 10/9 the 6-month presale runway ends before the build can, so DERIVED has a standing
-# soft-open collision that the tests on that chain expect.
+# soft-open collision that the tests on that chain expect. It also leaves out the 11/25 agency pick the site fixed, which falls
+# after the 10/26 VIP start that the chain derives, so the pick is derived too.
 # The generator copies a finished task's date into sites.yaml as an actual, such as digital-partner-selected from the agency pick.
 # These tests are about the rules and not about which dates the vault has finished, so they run on the planned inputs.
 ACTUALS = ("digital-partner-selected",)
 _JUNCTION_SITE = SITES["sites"]["junction"]
 JUNCTION = dict(_JUNCTION_SITE, inputs={k: v for k, v in _JUNCTION_SITE["inputs"].items() if k not in ACTUALS})
-DERIVED = dict(JUNCTION, inputs={k: v for k, v in JUNCTION["inputs"].items() if k not in ("vip-start", "presale-launch")})
+DERIVED = dict(JUNCTION, inputs={k: v for k, v in JUNCTION["inputs"].items() if k not in ("vip-start", "presale-launch", "digital-partner-selected")})
 AWAY = SITES["owner"]["away"]
 
 
