@@ -16,13 +16,34 @@ import milestones as ms  # noqa: E402
 D = datetime.date
 DURATIONS = ms.load_yaml("durations.yaml")
 SITES = ms.load_yaml("sites.yaml")
-# The rule tests read the derived chain, so they leave out the VIP start date the site holds while the launch date is open.
-JUNCTION = dict(SITES["sites"]["junction"], inputs={k: v for k, v in SITES["sites"]["junction"]["inputs"].items() if k != "vip-start"})
+# JUNCTION holds the real inputs, with the VIP start the site fixed. DERIVED leaves that date out, so the chain from the
+# kickoff derives it; with the kickoff on 10/9 the 6-month presale runway ends before the build can, so DERIVED has a standing
+# soft-open collision that the tests on that chain expect.
+# The generator copies a finished task's date into sites.yaml as an actual, such as digital-partner-selected from the agency pick.
+# These tests are about the rules and not about which dates the vault has finished, so they run on the planned inputs.
+ACTUALS = ("digital-partner-selected",)
+_JUNCTION_SITE = SITES["sites"]["junction"]
+JUNCTION = dict(_JUNCTION_SITE, inputs={k: v for k, v in _JUNCTION_SITE["inputs"].items() if k not in ACTUALS})
+DERIVED = dict(JUNCTION, inputs={k: v for k, v in JUNCTION["inputs"].items() if k not in ("vip-start", "presale-launch")})
 AWAY = SITES["owner"]["away"]
+
+
+# EARLY is the schedule Junction had before 12/9: the lease signed 12/14 to 12/29 and the architect starting 11/24. The tests that
+# need the presale runway to set soft open, or no collision other than the GM preference, build that case from it explicitly.
+EARLY = dict(JUNCTION["inputs"], **{"architect-start": D(2026, 11, 24), "lease-signed": (D(2026, 12, 14), D(2026, 12, 29))})
 
 
 def junction():
     return ms.resolve(DURATIONS, JUNCTION["inputs"])
+
+
+def derived():
+    return ms.resolve(DURATIONS, DERIVED["inputs"])
+
+
+def off_the_runway(sol):
+    """Conflicts other than the standing one where the presale runway ends before the build can."""
+    return [k for k in sol.conflicts if k.set_aside.phase != "presale-membership-sales"]
 
 
 def synthetic(constraints, events, **fixed):
@@ -61,7 +82,7 @@ class TestNotBeforeStart(unittest.TestCase):
 class TestResolve(unittest.TestCase):
     def test_inputs_pass_through(self):
         r = junction()
-        self.assertEqual(r["lease-signed"], (D(2026, 12, 14), D(2026, 12, 29)))
+        self.assertEqual(r["lease-signed"], (D(2027, 1, 31), D(2027, 1, 31)))
         self.assertEqual(r["presale-kickoff"], (D(2026, 10, 9), D(2026, 10, 9)))
 
     def test_sourcing_is_a_site_input(self):
@@ -76,13 +97,32 @@ class TestResolve(unittest.TestCase):
     def test_forward_chain_uses_template_durations(self):
         r = junction()
         rg = lambda a, b: (D(*a), D(*b))
-        self.assertEqual(r["construction-start"], rg((2027, 2, 9), (2027, 2, 16)))
-        self.assertEqual(r["lighting-flooring-delivered"], rg((2027, 3, 23), (2027, 3, 30)))
-        self.assertEqual(r["equipment-installed"], rg((2027, 5, 11), (2027, 5, 18)))
-        self.assertEqual(r["av-ordered"], rg((2027, 2, 16), (2027, 2, 23)))
-        self.assertEqual(r["equipment-ordered"], rg((2027, 3, 12), (2027, 4, 17)))
-        self.assertEqual(r["build-complete"], rg((2027, 5, 4), (2027, 5, 25)))
-        self.assertEqual(r["soft-open"], rg((2027, 5, 11), (2027, 6, 1)))
+        self.assertEqual(r["construction-start"], rg((2027, 4, 18), (2027, 4, 25)))
+        self.assertEqual(r["lighting-flooring-delivered"], rg((2027, 5, 30), (2027, 6, 6)))
+        self.assertEqual(r["equipment-installed"], rg((2027, 7, 18), (2027, 7, 25)))
+        self.assertEqual(r["av-ordered"], rg((2027, 4, 25), (2027, 5, 2)))
+        self.assertEqual(r["equipment-ordered"], rg((2027, 5, 19), (2027, 6, 10)))
+        self.assertEqual(r["build-complete"], rg((2027, 7, 11), (2027, 8, 1)))
+        self.assertEqual(r["soft-open"], rg((2027, 7, 18), (2027, 7, 25)))
+
+    def test_presale_runway_follows_the_11_24_call(self):
+        # VIP pre-booking runs 8 weeks, so launch falls on Monday 2/22, and membership sales run 4 months to soft open.
+        # With the lease on 1/31 the build ends after the runway and the sales window is set aside, so the runway is checked on
+        # the earlier schedule, where it sets soft open.
+        r = ms.resolve(DURATIONS, EARLY)
+        vip, (launch_lo, launch_hi), (soft_lo, soft_hi) = r["vip-start"][0], r["presale-launch"], r["soft-open"]
+        self.assertEqual(vip, D(2026, 12, 28))
+        self.assertEqual((launch_lo, launch_hi), (D(2027, 2, 22), D(2027, 2, 22)))
+        self.assertTrue(soft_lo <= ms.add_months(launch_hi, 4) <= soft_hi)
+        self.assertEqual((launch_lo - vip).days, 56)
+        self.assertEqual((soft_lo - launch_lo).days, 120)
+        self.assertEqual(derived()["presale-launch"][0] - derived()["vip-start"][0], datetime.timedelta(days=56))
+
+    def test_the_build_sets_the_earliest_soft_open_when_it_finishes_after_the_runway(self):
+        # Delivery 11/18 and launch fixed 10/20 let the runway end 2/17, the day the build allows, 91 days after construction starts.
+        inputs = dict(JUNCTION["inputs"], **{"landlord-delivery": D(2026, 11, 18), "permits-received": D(2026, 10, 1),
+                                             "presale-launch": D(2026, 10, 20)})
+        self.assertEqual(ms.resolve(DURATIONS, inputs)["soft-open"][0], D(2027, 2, 17))
 
     def test_equipment_is_ordered_and_paid_45_to_60_days_before_soft_open(self):
         r = junction()
@@ -103,13 +143,14 @@ class TestResolve(unittest.TestCase):
         self.assertEqual(rules[("soft-open", "equipment-ordered")].kind, "estimate")
 
     def test_new_equipment_milestones_add_no_flags_or_collisions(self):
-        sol = ms.solve(DURATIONS, JUNCTION["inputs"])
+        # On the schedule with the lease 12/14 to 12/29 the equipment dates fit, so only the GM preference is set aside.
+        sol = ms.solve(DURATIONS, EARLY)
         self.assertEqual([k.set_aside.name for k in sol.conflicts], ["presale-launch to gm-in-seat"])
 
     def test_construction_documents_take_28_days_from_the_architect_start(self):
         r = junction()
-        self.assertEqual(r["architect-start"], (D(2026, 11, 24), D(2026, 11, 24)))
-        self.assertEqual(r["construction-documents-complete"], (D(2026, 12, 22), D(2026, 12, 22)))
+        self.assertEqual(r["architect-start"], (D(2027, 1, 31), D(2027, 1, 31)))
+        self.assertEqual(r["construction-documents-complete"], (D(2027, 2, 28), D(2027, 2, 28)))
 
     def test_later_architect_start_moves_the_permit_dates_by_the_same_days(self):
         late = ms.resolve(DURATIONS, dict(JUNCTION["inputs"], **{"architect-start": D(2026, 12, 8)}))
@@ -118,8 +159,8 @@ class TestResolve(unittest.TestCase):
 
     def test_permit_review_follows_submission(self):
         r = junction()
-        self.assertEqual(r["permits-submitted"], (D(2026, 12, 22), D(2026, 12, 22)))
-        self.assertEqual(r["permits-received"], (D(2027, 2, 2), D(2027, 2, 9)))
+        self.assertEqual(r["permits-submitted"], (D(2027, 2, 28), D(2027, 2, 28)))
+        self.assertEqual(r["permits-received"], (D(2027, 4, 11), D(2027, 4, 18)))
 
     def test_delivery_is_the_planning_assumption(self):
         self.assertEqual(junction()["landlord-delivery"], (D(2027, 2, 8), D(2027, 2, 8)))
@@ -133,83 +174,90 @@ class TestResolve(unittest.TestCase):
         early = ms.resolve(DURATIONS, dict(JUNCTION["inputs"], **{"landlord-delivery": D(2027, 1, 15)}))
         self.assertEqual(early["construction-start"], junction()["construction-start"])
         self.assertEqual(early["soft-open"], junction()["soft-open"])
-        late = ms.resolve(DURATIONS, dict(JUNCTION["inputs"], **{"landlord-delivery": D(2027, 2, 12)}))
-        self.assertEqual(late["construction-start"], (D(2027, 2, 12), D(2027, 2, 16)))
+        late = ms.resolve(DURATIONS, dict(JUNCTION["inputs"], **{"landlord-delivery": D(2027, 4, 21)}))
+        # Permits plus the week to mobilize allow 4/18 to 4/25, so a delivery on 4/21 sets the earliest start and the latest stays 4/25.
+        self.assertEqual(late["construction-start"], (D(2027, 4, 21), D(2027, 4, 25)))
 
     def test_construction_waits_for_the_later_of_delivery_and_permits(self):
-        late = dict(JUNCTION["inputs"], **{"landlord-delivery": D(2027, 3, 1)})
-        self.assertEqual(ms.resolve(DURATIONS, late)["construction-start"], (D(2027, 3, 1), D(2027, 3, 1)))
-        self.assertEqual(junction()["construction-start"][0], D(2027, 2, 9))
+        late = dict(JUNCTION["inputs"], **{"landlord-delivery": D(2027, 5, 3)})
+        self.assertEqual(ms.resolve(DURATIONS, late)["construction-start"], (D(2027, 5, 3), D(2027, 5, 3)))
+        self.assertEqual(junction()["construction-start"][0], D(2027, 4, 18))
 
     def test_template_gaps_from_construction_start(self):
         # Template: construction 11/18, lighting 12/30, install 2/17. Jason Park: CO 12 to 14 weeks in, open a week later.
         start = D(2026, 11, 18)
-        inputs = dict(JUNCTION["inputs"], **{"landlord-delivery": start,
-                                             "permits-received": D(2026, 10, 1)})
+        inputs = dict(JUNCTION["inputs"], **{"landlord-delivery": start, "permits-received": D(2026, 10, 1),
+                                             "presale-launch": D(2026, 10, 20)})
         r = ms.resolve(DURATIONS, inputs)
         self.assertEqual(r["lighting-flooring-delivered"][0], D(2026, 12, 30))
         self.assertEqual(r["equipment-installed"][0], D(2027, 2, 17))
         self.assertEqual(r["build-complete"][0], D(2027, 2, 10))
-        self.assertEqual(r["soft-open"][0], D(2027, 2, 17))
+        self.assertEqual(r["soft-open"][0], D(2027, 2, 17))    # the build's earliest, since the runway from the fixed launch ends the same day
 
     def test_rent_starts_150_days_after_the_later_not_before_rule(self):
-        # Delivery 2/8 plus 150 days is 7/8, later than the earliest permits plus 150 days, 7/2, and the latest permits give 7/9.
-        self.assertEqual(junction()["rent-commences"], (D(2027, 7, 8), D(2027, 7, 9)))
+        # The permits, 4/11 to 4/18, plus 150 days give 9/8 to 9/15, later than delivery 2/8 plus 150 days, 7/7, so the permits set the date.
+        self.assertEqual(junction()["rent-commences"], (D(2027, 9, 8), D(2027, 9, 15)))
+        # A delivery on 5/3 plus 150 days is 9/30, later than both permit dates, so the delivery sets it.
+        late = ms.resolve(DURATIONS, dict(JUNCTION["inputs"], **{"landlord-delivery": D(2027, 5, 3)}))
+        self.assertEqual(late["rent-commences"], (D(2027, 9, 30), D(2027, 9, 30)))
 
     def test_permits_submitted_within_60_days_of_lease(self):
-        # 60 days after the latest lease is 2/27, so an architect start on 2/1 puts submission at 3/1 and the requirement collides.
-        sol = ms.solve(DURATIONS, dict(JUNCTION["inputs"], **{"architect-start": D(2027, 2, 1)}))
+        # 60 days after the lease on 1/31 is 4/1, so an architect start on 4/5 puts submission at 5/3 and the requirement collides.
+        sol = ms.solve(DURATIONS, dict(JUNCTION["inputs"], **{"architect-start": D(2027, 4, 5)}))
         self.assertIn("lease-signed to permits-submitted", [k.set_aside.name for k in sol.conflicts])
-        # An architect start on 11/24 leaves the lease requirement intact.
+        # The architect starting with the lease on 1/31 submits 2/28, inside the 60 days, so the requirement stays intact.
         self.assertNotIn("lease-signed to permits-submitted", [k.set_aside.name for k in ms.solve(DURATIONS, JUNCTION["inputs"]).conflicts])
 
     def test_site_fixed_submission_leaves_the_lease_range_alone(self):
         # The rule runs from the lease to the submission, so a submission fixed on 12/14 does not narrow the lease.
-        self.assertEqual(junction()["lease-signed"], (D(2026, 12, 14), D(2026, 12, 29)))
+        self.assertEqual(junction()["lease-signed"], (D(2027, 1, 31), D(2027, 1, 31)))
 
     def test_forward_chain_from_presale_kickoff(self):
-        r = junction()
+        r = derived()
         self.assertEqual(r["vip-start"], (D(2026, 10, 23), D(2026, 10, 26)))
-        self.assertEqual(r["presale-launch"], (D(2026, 12, 4), D(2026, 12, 21)))
-        self.assertEqual(r["grand-opening"], (D(2027, 6, 22), D(2027, 7, 27)))
+        self.assertEqual(r["presale-launch"], (D(2026, 12, 18), D(2026, 12, 21)))
+        # The runway from a 10/26 VIP start ends 4/26, 15 days before the build allows, so the sales window is set aside.
+        # The 8-week pre-booking also puts launch 12/18 to 12/21, so the GM preference, 3 weeks before launch, misses by a few days.
+        self.assertEqual([k.set_aside.name for k in ms.solve(DURATIONS, DERIVED["inputs"]).conflicts], ["presale-membership-sales", "presale-launch to gm-in-seat"])
+        self.assertEqual(r["grand-opening"], (D(2027, 8, 29), D(2027, 9, 19)))    # from the build, since the sales window is set aside
 
     def test_presale_prerequisites_fall_between_kickoff_and_vip_start(self):
-        r = junction()
+        r = derived()
         self.assertEqual(r["membership-agreement-finalized"], (D(2026, 10, 9), D(2026, 10, 26)))
         # The agency needs 5 days after the pick to set up before the VIP start.
         self.assertEqual(r["digital-partner-selected"], (D(2026, 10, 9), D(2026, 10, 21)))
 
     def test_the_kit_order_runs_from_kickoff_to_the_latest_the_gm_and_launch_checks_allow(self):
-        self.assertEqual(junction()["presale-kit-ordered"], (D(2026, 10, 9), D(2026, 12, 4)))
+        self.assertEqual(derived()["presale-kit-ordered"], (D(2026, 10, 9), D(2026, 12, 4)))
 
     def test_a_prerequisite_the_site_dates_after_vip_start_collides(self):
         for key in ("digital-partner-selected", "membership-agreement-finalized"):
-            inputs = dict(JUNCTION["inputs"], **{key: D(2026, 10, 30)})
+            inputs = dict(DERIVED["inputs"], **{key: D(2026, 10, 30)})
             s = ms.solve(DURATIONS, inputs)
             self.assertIn("requirement", [k.set_aside.kind for k in s.conflicts], key)
 
     def test_a_kit_order_after_vip_start_is_fine_but_inside_14_days_of_launch_collides(self):
         key = "presale-kit-ordered"
-        late = ms.solve(DURATIONS, dict(JUNCTION["inputs"], **{key: D(2026, 10, 30)}))
-        self.assertEqual([k for k in late.conflicts if not k.soft], [])
-        too_late = ms.solve(DURATIONS, dict(JUNCTION["inputs"], **{key: D(2026, 12, 10)}))
+        late = ms.solve(DURATIONS, dict(DERIVED["inputs"], **{key: D(2026, 10, 30)}))
+        self.assertEqual([k for k in off_the_runway(late) if not k.soft], [])
+        too_late = ms.solve(DURATIONS, dict(DERIVED["inputs"], **{key: D(2026, 12, 10)}))
         self.assertIn("requirement", [k.set_aside.kind for k in too_late.conflicts])
 
     def test_a_prerequisite_the_site_dates_inside_the_window_leaves_vip_start_alone(self):
-        inputs = dict(JUNCTION["inputs"], **{"membership-agreement-finalized": D(2026, 10, 24)})
+        inputs = dict(DERIVED["inputs"], **{"membership-agreement-finalized": D(2026, 10, 24)})
         s = ms.solve(DURATIONS, inputs)
-        self.assertEqual([k for k in s.conflicts if not k.soft], [])
+        self.assertEqual([k for k in off_the_runway(s) if not k.soft], [])
         self.assertEqual(s.ranges["vip-start"], (D(2026, 10, 23), D(2026, 10, 26)))
         self.assertEqual(s.ranges["membership-agreement-finalized"], (D(2026, 10, 24), D(2026, 10, 24)))
 
     def test_kickoff_slip_moves_vip_and_launch_and_the_gm_target_follows_launch(self):
-        # Kickoff 10/14 gives VIP 10/28 to 10/31 and launch 12/09 to 12/26 from the durations alone.
+        # Kickoff 10/14 gives VIP 10/28 to 10/31 and launch 12/26 to 1/1 from the durations alone.
         # The GM preference runs from launch to the GM, so it leaves both ranges alone and dates the GM back from launch.
-        inputs = dict(JUNCTION["inputs"], **{"presale-kickoff": D(2026, 10, 14)})
+        inputs = dict(DERIVED["inputs"], **{"presale-kickoff": D(2026, 10, 14)})
         s = ms.solve(DURATIONS, inputs)
         self.assertEqual(s.ranges["vip-start"], (D(2026, 10, 28), D(2026, 10, 31)))
-        self.assertEqual(s.ranges["presale-launch"], (D(2026, 12, 9), D(2026, 12, 26)))
-        self.assertEqual(s.conflicts, [])
+        self.assertEqual(s.ranges["presale-launch"], (D(2026, 12, 23), D(2026, 12, 26)))
+        self.assertEqual(off_the_runway(s), [])
 
     def test_site_fixed_date_replaces_the_estimates(self):
         inputs = dict(JUNCTION["inputs"], **{"presale-launch": D(2026, 12, 14)})
@@ -281,23 +329,24 @@ class TestConstraintModel(unittest.TestCase):
         self.assertEqual(len(s.conflicts), 1)
 
     def test_junction_gm_preference_misses_its_ideal_because_of_the_fibr_estimate(self):
+        # The lease on 1/31 also sets aside the sales window, so pick the GM preference out of the conflicts.
         s = ms.solve(DURATIONS, JUNCTION["inputs"])
-        self.assertEqual(len(s.conflicts), 1)
+        self.assertEqual([x.set_aside.name for x in s.conflicts], ["presale-launch to gm-in-seat", "presale-membership-sales"])
         k = s.conflicts[0]
-        self.assertEqual(k.short, 4)
+        self.assertEqual(k.short, 45)
         self.assertEqual(k.set_aside.name, "presale-launch to gm-in-seat")
         names = {x.name for x in k.constraints}
         self.assertIn("presale-launch to gm-in-seat", names)
         self.assertIn("gm-sourcing to gm-offer-accepted", names)
         self.assertTrue(k.soft)
-        self.assertIn("Ideal missed by 4 days: the preference presale-launch to gm-in-seat", k.message)
-        self.assertIn("improved by 4 days in total", k.message)
-        for date in ("2026-11-30", "2026-11-20", "2026-12-04", "2026-12-21"):
+        self.assertIn("Ideal missed by 45 days: the preference presale-launch to gm-in-seat", k.message)
+        self.assertIn("improved by 45 days in total", k.message)
+        for date in ("2027-02-01", "2026-11-20", "2026-12-18", "2027-02-22"):
             self.assertIn(date, k.message)
 
     def test_conflict_shows_the_estimates_without_the_requirement(self):
         s = ms.solve(DURATIONS, JUNCTION["inputs"])
-        self.assertEqual(s.ranges["presale-launch"], (D(2026, 12, 4), D(2026, 12, 21)))
+        self.assertEqual(s.ranges["presale-launch"], (D(2027, 2, 22), D(2027, 2, 22)))
         self.assertEqual(s.ranges["gm-in-seat"], (D(2026, 12, 4), D(2026, 12, 18)))
 
     def test_a_preference_gives_before_an_estimate_and_a_requirement_is_not_soft(self):
@@ -353,8 +402,9 @@ class TestConstraintModel(unittest.TestCase):
             ms.constraints_of(bad)
 
     def test_requirement_met_means_no_conflict(self):
-        inputs = dict(JUNCTION["inputs"], **{"gm-sourcing": D(2026, 10, 2)})
-        self.assertEqual(ms.solve(DURATIONS, inputs).conflicts, [])
+        # With the VIP start left to the kickoff chain, launch is 12/21 to 12/27 and the GM preference holds.
+        inputs = dict(DERIVED["inputs"], **{"gm-sourcing": D(2026, 10, 2)})
+        self.assertEqual(off_the_runway(ms.solve(DURATIONS, inputs)), [])
 
     def test_two_estimates_collide_and_the_one_listed_last_gives(self):
         off = synthetic([c("a", "b", 10, 10), c("a", "b", 20, 20)], ["a", "b"], a=1)
@@ -403,8 +453,8 @@ class TestFlags(unittest.TestCase):
         m = self.messages(junction())
         lease = [t for k, t in ms.flags(junction(), JUNCTION["limits"], AWAY) if k == "lease-signed"]
         self.assertTrue(any("one-time 90-day extension" in t for t in lease))
-        self.assertIn("1 months past", m["soft-open"])
-        self.assertIn("$2,500", m["soft-open"])
+        self.assertIn("3 months past", m["soft-open"])
+        self.assertIn("$7,500", m["soft-open"])
         self.assertIn("hard stop", m["gm-in-seat"])
 
     def test_lease_before_deadline_is_clean(self):
@@ -431,7 +481,7 @@ class TestConflictFlags(unittest.TestCase):
         self.assertEqual(key, "gm-in-seat")
         self.assertIn("presale-launch to gm-in-seat", msg)
         self.assertIn("gm-sourcing to gm-offer-accepted", msg)
-        self.assertIn("4 days", msg)
+        self.assertIn("45 days", msg)
 
 
 class TestInputRows(unittest.TestCase):
@@ -444,7 +494,7 @@ class TestInputRows(unittest.TestCase):
         by_key = {r[0]: r for r in rows}
         self.assertEqual(by_key["landlord-delivery"][2:4], ((D(2027, 2, 8), D(2027, 2, 8)), "assumed"))
         self.assertEqual(by_key["presale-kickoff"][3], "committed")
-        self.assertEqual(by_key["lease-signed"][2:4], ((D(2026, 12, 14), D(2026, 12, 29)), "estimated"))
+        self.assertEqual(by_key["lease-signed"][2:4], ((D(2027, 1, 31), D(2027, 1, 31)), "estimated"))
 
     def test_rows_follow_milestone_order(self):
         keys = [r[0] for r in self.rows()]
@@ -469,23 +519,23 @@ class TestInputRows(unittest.TestCase):
 class TestSetAsideRows(unittest.TestCase):
     def test_lists_the_preference_set_aside_and_what_it_collides_with(self):
         rule, kind, others, short = ms.set_aside_rows(ms.solve(DURATIONS, JUNCTION["inputs"]).conflicts)[0]
-        self.assertEqual((rule, kind, short), ("presale-launch to gm-in-seat", "preference", 4))
+        self.assertEqual((rule, kind, short), ("presale-launch to gm-in-seat", "preference", 45))
         self.assertIn("gm-sourcing to gm-offer-accepted", others)
         self.assertNotIn("presale-launch to gm-in-seat", others)
 
     def test_rows_follow_the_order_ignored(self):
-        inputs = dict(JUNCTION["inputs"], **{"landlord-delivery": D(2027, 5, 1)})
+        inputs = dict({k: v for k, v in JUNCTION["inputs"].items() if k != "presale-launch"}, **{"landlord-delivery": D(2027, 5, 1)})
         rows = ms.set_aside_rows(ms.solve(DURATIONS, inputs).conflicts)
         self.assertEqual(len(rows), 2)
         self.assertIn("presale-membership-sales", rows[0][0])
 
 
 class TestPhaseFlags(unittest.TestCase):
-    def messages(self, inputs=None):
-        s = ms.solve(DURATIONS, dict(JUNCTION["inputs"], **(inputs or {})))
+    def messages(self, inputs=None, base=JUNCTION):
+        s = ms.solve(DURATIONS, dict(base["inputs"], **(inputs or {})))
         return dict(ms.phase_flags(DURATIONS, s.ranges, s.set_aside_phases)), s.ranges
 
-    def test_junction_sales_window_is_inside_four_to_six_months(self):
+    def test_junction_sales_window_is_four_months(self):
         m, _ = self.messages()
         self.assertNotIn("soft-open", m)
 
@@ -493,34 +543,38 @@ class TestPhaseFlags(unittest.TestCase):
         s = ms.solve(DURATIONS, dict(JUNCTION["inputs"], **{"landlord-delivery": D(2027, 6, 1)}))
         messages = [k.message for k in s.conflicts if k.set_aside.phase == "presale-membership-sales"]
         self.assertEqual(len(messages), 1)
-        self.assertIn("improve by 73 days in total", messages[0])
+        self.assertIn("improve by 67 days in total", messages[0])
         self.assertIn("landlord-delivery to construction-start", messages[0])
         self.assertNotIn("soft-open", dict(ms.phase_flags(DURATIONS, s.ranges, s.set_aside_phases)))
 
     def test_derived_phases_are_clean(self):
-        m, _ = self.messages()
+        m, _ = self.messages(base=DERIVED)
         self.assertNotIn("vip-start", m)
         self.assertNotIn("presale-launch", m)
 
     def test_soft_open_inside_the_bound_is_clean(self):
-        # Early permits and delivery 12/14 give soft open 4/16 to 4/26, inside 90 to 150 days.
+        # Early permits and delivery 12/14 let the build finish by 4/16, so the runway sets soft open and the window stays 4 months.
         m, _ = self.messages({"permits-submitted": D(2026, 10, 30), "landlord-delivery": D(2026, 12, 14)})
         self.assertNotIn("soft-open", m)
 
-    def test_soft_open_too_soon_after_launch_is_a_conflict(self):
+    def test_a_later_launch_moves_soft_open_and_is_not_a_conflict(self):
+        # The build gives soft open no latest date, so a launch fixed on 6/1 puts soft open 4 months after it.
         s = ms.solve(DURATIONS, dict(JUNCTION["inputs"], **{"presale-launch": D(2027, 6, 1)}))
-        self.assertIn("presale-membership-sales", [k.set_aside.name for k in s.conflicts])
+        self.assertEqual(off_the_runway(s), s.conflicts)
+        self.assertEqual(s.ranges["soft-open"], (D(2027, 9, 29), D(2027, 10, 2)))
 
     def test_site_fixed_launch_outside_the_range_is_flagged(self):
-        m, _ = self.messages({"presale-launch": D(2027, 1, 20)})
+        m, _ = self.messages({"presale-launch": D(2027, 3, 20)})
         self.assertIn("presale-vip-booking", m["presale-launch"])
-        self.assertIn("over its planned", m["presale-launch"])
+        self.assertIn("at least 26 days over its planned 56 days", m["presale-launch"])
+        m, _ = self.messages({"presale-launch": D(2027, 1, 20)})
+        self.assertIn("under its planned 56 days", m["presale-launch"])
 
     def test_phase_rows_list_every_phase(self):
         _, r = self.messages()
         rows = ms.phase_rows(DURATIONS, r)
         self.assertEqual([p[0] for p in rows], [p["key"] for p in DURATIONS["phases"]])
-        self.assertEqual(dict((p[0], p[4]) for p in rows)["presale-membership-sales"], (158, 162))
+        self.assertEqual(dict((p[0], p[4]) for p in rows)["presale-membership-sales"], (146, 153))
 
 
 class TestRender(unittest.TestCase):
@@ -540,7 +594,8 @@ class TestRender(unittest.TestCase):
 
     def test_a_narrowed_input_also_shows_the_range_the_site_gave(self):
         narrowed = dict(junction(), **{"lease-signed": (D(2026, 12, 14), D(2026, 12, 20))})
-        rows = {r[0]: r for r in ms.milestone_rows(DURATIONS, narrowed, JUNCTION)}
+        given_a_range = dict(JUNCTION, inputs=dict(JUNCTION["inputs"], **{"lease-signed": (D(2026, 12, 14), D(2026, 12, 29))}))
+        rows = {r[0]: r for r in ms.milestone_rows(DURATIONS, narrowed, given_a_range)}
         self.assertEqual(rows["lease-signed"][3], "estimated, given 2026-12-14 to 2026-12-29")
 
     def test_point_and_range_formats(self):
@@ -553,10 +608,13 @@ class TestSections(unittest.TestCase):
         text = ms.render_sections(DURATIONS, JUNCTION, ms.solve(DURATIONS, JUNCTION["inputs"]))
         heads = [l for l in text.splitlines() if l.startswith("#### ")]
         self.assertEqual(heads, ["#### Milestones", "#### Flags"])
-        self.assertIn("- `presale-launch to gm-in-seat` (preference) was set aside, 4 days short", text)
+        self.assertIn("- `presale-launch to gm-in-seat` (preference) was set aside, 45 days short", text)
 
     def test_flags_heading_is_left_out_when_nothing_is_off(self):
-        text = ms.render_sections(DURATIONS, JUNCTION, ms.Solution(junction(), [], set()))
+        # A kickoff on 12/14 sets up the 12/28 VIP start in 14 days, so no phase runs off its planned length.
+        # The earlier schedule keeps the build inside the sales window, so only the kickoff decides the phase lengths.
+        ranges = ms.resolve(DURATIONS, dict(EARLY, **{"presale-kickoff": D(2026, 12, 14)}))
+        text = ms.render_sections(DURATIONS, JUNCTION, ms.Solution(ranges, [], set()))
         self.assertNotIn("#### Flags", text)
         self.assertNotIn("#### Inputs", text)
 

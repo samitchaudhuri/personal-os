@@ -54,17 +54,17 @@ phases:
     label: VIP interest list and pre-booking
     start: vip-start
     end: presale-launch
-    duration_days: [42, 56]
+    duration_days: [56, 56]
     kind: estimate
-    basis: Michelle Tomko said on 10/14 that VIP booking runs 6 to 8 weeks, which widens the deck's about 6 weeks, and the 10/9 call set 12/14 for launch, 49 days after a 10/26 start
+    basis: Elise Budowanec confirmed VIP pre-booking as 8 weeks on the 11/24 call with Michelle Tomko, which replaces the 2 calendar months, 59 to 62 days, that the 11/19 systemwide slides gave. Membership sales still run 4 calendar months from launch to soft open, so the runway from VIP start is 8 weeks plus 4 months, and the last week of pre-booking is the promotional push to the whole list before launch
 
   - key: presale-membership-sales
     label: Founding membership sales
     start: presale-launch
     end: soft-open
-    duration_days: [120, 180]
+    duration_days: [120, 123]
     kind: estimate
-    basis: Michelle Tomko said on 10/14 that membership sales run 4 to 6 months, which replaces the deck and the playbook's 3 to 5 months. Soft open mostly comes from the build chain, so this phase bounds it from launch and flags a build that falls outside the window
+    basis: The 11/19 systemwide slides run ongoing pre-sale and community support through months 3 to 6, so membership sales run 4 calendar months, 120 to 123 days, from launch to soft open, and the whole runway from VIP start is 6 months. This replaces Michelle Tomko's 10/14 estimate of 4 to 6 months. The build only sets the earliest soft open, as a not-before rule, so this phase sets the date when the build finishes sooner and collides with a build that finishes later
 
 constraints:
   - {from: presale-kickoff, to: digital-partner-selected, duration_days: [0,], kind: requirement}
@@ -90,7 +90,7 @@ constraints:
   - {from: soft-open, to: equipment-ordered, duration_days: [-60, -45], kind: estimate}
   - {from: construction-start, to: millwork-lighting-ordered, duration_days: [0, 0], kind: estimate}
   - {from: construction-start, to: build-complete, duration_days: [84, 98], kind: estimate}
-  - {from: construction-start, to: soft-open, duration_days: [91, 105], kind: estimate}
+  - {from: construction-start, to: soft-open, duration_days: [91,], kind: estimate}
   - {from: soft-open, to: grand-opening, duration_days: [42, 56], kind: estimate}
 
 milestones:
@@ -218,19 +218,19 @@ milestones:
   - key: soft-open
     label: Soft open
     gantt_row: 49
-    basis: One week after the certificate of occupancy, the template's gap between its 15 and 16 weeks of build
+    basis: The later of two dates. The build allows it no earlier than 91 days after construction starts, one week after the certificate of occupancy, and the presale runway puts it 4 months after launch, which is 6 months after the VIP start
 
   - key: vip-start
     label: Pre-booking starts, VIP list opens
     gantt_row: 38
     fixable: true
-    basis: Presale kickoff plus the set up phase
+    basis: Presale kickoff plus the set up phase, or the date the site gives
 
   - key: presale-launch
     label: Membership sales start, presale launch
     gantt_row: 43
     fixable: true
-    basis: VIP start plus the pre-booking phase
+    basis: VIP start plus the 2 months of pre-booking, so the week before launch is the last week of pre-booking
 
   - key: grand-opening
     label: Grand opening

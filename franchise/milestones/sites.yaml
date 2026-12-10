@@ -12,19 +12,23 @@ sites:
     inputs:
       presale-kickoff: 2026-10-09      # scheduled by Elise, 11:30 AM PT
       vip-start: 2026-12-28 # plan of record from Elise's 11/5 email, a Monday after the holidays on 5th Element's advice; it may change, so update it here and rerun
+      presale-launch: 2027-02-22 # Monday, 8 weeks after the VIP start, confirmed by Elise on 11/24; it replaces the 2/15 Kite template date, so update it here and rerun
       gm-sourcing: 2026-10-06       # Fibr's clock start, per Regan Hahn on the 10/7 call
-      lease-signed: [2026-12-14, 2026-12-29] # first draft received 10/30 plus Anson's 45 to 60 days; Lynnsee's 6-week average falls just before
+      lease-signed: 2027-01-31 # Anson's goal in his 12/9 reply; he says it could slip into February because the landlord has been slow, so move it when the landlord's comments arrive
       landlord-delivery: 2027-02-08 # planning assumption, not a landlord commitment: the latest permit approval, so delivery never delays the build. Replace it when the landlord commits
-      architect-start: 2026-11-24 # the architect pick date, signed before the lease so the landlord has our drawings for its permit; every architect waits for the new DIP and revised space plan, so move it when they arrive
+      architect-start: 2027-01-31 # at lease signing, chosen 12/9 after Anson wrote that the lease will not sign by year-end and the architect can wait for the first lease turn; it replaces 11/24, when the contract was to be signed before the lease so the landlord had our drawings for its permit, so move it with the lease
       bid-complete: 2026-12-22 # Vision Track completion on 10/14
+      digital-partner-selected: 2026-11-25  # finished, task ulc-marketing-agency-pick
     status:
       presale-kickoff: committed
       vip-start: committed
+      presale-launch: committed
       lease-signed: estimated
       gm-sourcing: committed
       landlord-delivery: assumed
       architect-start: assumed
       bid-complete: committed
+      digital-partner-selected: committed
     outputs:
       timeline_csv: "~/Library/CloudStorage/GoogleDrive-samit.chaudhuri@gmail.com/My Drive/Work/Franchise/ULC-Personal/Development/Opening Timeline/ULC Los Gatos Opening Timeline.csv"
       ramp: "~/Library/CloudStorage/GoogleDrive-samit.chaudhuri@gmail.com/My Drive/Work/Franchise/ULC-Personal/Finance/Funding Plan/ULC Funding Ramp.xlsx"
@@ -36,9 +40,10 @@ sites:
       opening_extension_fee_per_month: 2500
       gm_hard_stop: 2026-12-11
     basis:
+      presale-launch: Elise Budowanec confirmed 8 weeks of VIP pre-booking on the 11/24 call with Michelle Tomko, so launch is Monday 2/22 after the 12/28 VIP start. It replaces the 2/15 Kite template date from Samit's 11/6 confirmation and the 2 calendar months, 2/25 to 2/28, from the 11/19 slides. Soft open stays 6/25, the 4 months from launch
       vip-start: Elise Budowanec emailed on 11/5 that 5th Element recommends starting the VIP campaign after the holidays, on Monday 12/28, and she and Michelle Tomko will slot it in. It replaces the 11/2 placeholder, the 12/24 date from the 10/30 sync and the 12/21 alternative, and it is the plan of record for scheduling and communication until Elise says otherwise
-      architect-start: The pick is due 11/24 and the architect needs the new DIP, expected the week of 11/9, and the revised space plan, so 11/24 is a placeholder until the contract is signed. The contract is signed before the lease, decided 11/3, because the landlord needs our drawings to submit its permit
+      architect-start: Samit chose lease signing, 1/31/2027, on 12/9 after Anson's 12/8 and 12/9 emails put the lease at 1/31 or later, so the architect starts when the lease signs. It replaces the 11/24 placeholder, which assumed the contract was signed before the lease so the landlord had our drawings for its permit (decided 11/3), and the architect pick was still open on 12/9
       bid-complete: Vision Track completion date for the bid, shown by Jason Park on 10/14
       landlord-delivery: Our planning assumption is 2/8, the latest date permits can be approved, so that delivery never delays construction. A commitment from the landlord replaces it, and a later date moves the build dates while an earlier one changes nothing; Greg's April 2027 availability from 8/27 is not committed, and Jason Park is asking Anson for the real date
       gm-sourcing: Regan Hahn said on the 10/7 call that the Fibr clock started 10/6, the day Samit signed the agreement, so the first vetted candidates reach Michelle between 10/13 and 10/16
-      lease-signed: Anson Switzer's 45 to 60 days from the first draft, which arrived 10/30 and went to the attorney the same day and not about 10/15 as first assumed, and it sits past the top of Lynnsee Starr's range of 2 weeks to 2 months, which averages 6 weeks; any date after 2026-11-09 needs the one-time extension
+      lease-signed: Anson Switzer's goal of 1/31/2027 from his 12/9 reply, which replaces his earlier 45 to 60 days from the first draft of 10/30. He says leases are taking longer and it could go into February because the landlord has been slow to comment. Any date after 2026-11-09 needs the one-time extension, and a signing after 2027-02-07 passes it
